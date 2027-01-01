@@ -1,0 +1,51 @@
+{
+  "format": 1,
+  "id": "zerotier-rs",
+  "name": "zerotier-rs",
+  "version": "1.0.0",
+  "revision": 1,
+  "min_host_version": "2.1.0",
+  "description": "【AI 编写】zerotier-rs：纯 Rust 重写控制器与内嵌中文界面（零 Go 运行时），驱动官方 ZeroTier One v1.4.6 静态内核：多网络加入、zt 接口级转发与策略路由、可选 LAN 伪装，保留原厂 FFE 加速。",
+  "author": "li929752433",
+  "homepage": "https://github.com/li929752433/zteplus-plugin-zerotier-rs",
+  "icon": "assets/icon.svg",
+  "arch": "arm64",
+  "kind": "service",
+  "entry": "bin/zerotier-ctl",
+  "entry_mode": "xz_runtime",
+  "restart": "on_failure",
+  "memory_mb": 64,
+  "cpu_affinity": "non_cpu0",
+  "privileged": true,
+  "host_api": [
+    "summary:write"
+  ],
+  "network": {
+    "net_up": "scripts/net_up.sh",
+    "net_down": "scripts/net_down.sh"
+  },
+  "stop": "scripts/cleanup.sh",
+  "web_ui": {
+    "auto_port": true,
+    "path": "/",
+    "mount": "menu",
+    "title": "zerotier-rs"
+  },
+  "healthcheck": {
+    "http_path": "/api/health",
+    "interval_s": 30,
+    "timeout_s": 3,
+    "retries": 3
+  },
+  "actions": [
+    {
+      "id": "status",
+      "label": "查看组网状态",
+      "command": "scripts/status.sh",
+      "timeout_s": 10
+    }
+  ],
+  "mcp": {
+    "expose_status": true
+  }
+}

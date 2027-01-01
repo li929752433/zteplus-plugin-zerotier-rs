@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zerotier-rs</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<main class="wrap">
+  <header class="head">
+    <div>
+      <h1>zerotier-rs <span class="ai-pill" title="本插件代码由 AI 编写">AI 编写</span></h1>
+      <p class="sub">由 AI 编写 · 纯 Rust 控制器 · 官方 ZeroTier One 静态内核 · 接口级转发保护原厂 FFE 加速</p>
+    </div>
+    <span id="badge" class="badge">加载中…</span>
+  </header>
+
+  <p id="err" class="banner err" hidden></p>
+  <p id="hint" class="banner hint" hidden></p>
+
+  <section class="card">
+    <h2>运行状态</h2>
+    <dl class="grid">
+      <div><dt>ZeroTier 地址</dt><dd id="address">—</dd></div>
+      <div><dt>内核版本</dt><dd id="version">—</dd></div>
+      <div><dt>在线</dt><dd id="online">—</dd></div>
+      <div><dt>zt 接口</dt><dd id="iface">—</dd></div>
+      <div><dt>策略路由</dt><dd id="policy">—</dd></div>
+      <div><dt>对端数量</dt><dd id="peers">—</dd></div>
+    </dl>
+    <p class="muted small-note">控制端运行模式：<code id="ctrl-mode">—</code></p>
+  </section>
+
+  <section class="card">
+    <h2>已加入的网络</h2>
+    <div id="networks" class="nets">
+      <p class="muted">暂无网络</p>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>配置</h2>
+    <form id="form" autocomplete="off">
+      <label class="field">
+        <span>网络 ID（每行一个，16 位十六进制）</span>
+        <textarea id="networksInput" rows="3" spellcheck="false" placeholder="8056c2e21c000001"></textarea>
+      </label>
+      <div class="toggles">
+        <label><input type="checkbox" id="allowManaged"> 接受托管 IP 与路由（推荐开启）</label>
+        <label><input type="checkbox" id="allowGlobal"> 允许全局（公网）托管 IP</label>
+        <label><input type="checkbox" id="allowDefault"> 允许托管默认路由（会接管出口，谨慎）</label>
+        <label><input type="checkbox" id="allowDns"> 允许托管 DNS（可能改路由器 DNS，不建议）</label>
+        <label><input type="checkbox" id="policyRouting"> 局域网设备访问对端网段（策略路由表 92 / pref 41）</label>
+        <label><input type="checkbox" id="lanMasquerade"> 局域网访问 ZeroTier 对端时做源地址伪装（MASQUERADE）</label>
+        <label><input type="checkbox" id="lanAccessMasq"> 外部 ZeroTier 设备访问局域网时做源地址伪装（zt→LAN SNAT，推荐开启）</label>
+      </div>
+      <label class="field small">
+        <span>UDP 与本地 API 端口（默认 9993）</span>
+        <input type="number" id="port" min="1024" max="65535" step="1">
+      </label>
+      <div class="actions">
+        <button type="submit" class="btn primary">保存并应用</button>
+        <span id="saved" class="muted"></span>
+      </div>
+    </form>
+    <details class="help">
+      <summary>使用说明</summary>
+      <ol>
+        <li>在 ZeroTier Central 创建网络，把 16 位 Network ID 填入上方并保存；纯 Rust 控制器会自动校验、写入 <code>local.conf</code> 并同步加入网络。</li>
+        <li>首次启动会生成设备身份（约 10–30 秒）；拿到 ZeroTier 地址后到 ZeroTier Central 勾选 <b>Authorize</b> 授权本节点。</li>
+        <li>让外网设备访问家里局域网：在 ZeroTier Central 添加 Managed Route（如 <code>192.168.21.0/24</code>，Via 填本机 ZT 地址）；保持「外部设备访问局域网伪装」开启。</li>
+        <li>本插件以高权限运行以便创建 <code>zt*</code> 接口，但仅操作 <code>zt*</code> 接口与 <code>ZTEPLUS_PLUG_ZEROTIER_*</code> 链，不改全局 <code>ip_forward</code>，不影响原厂 FFE 与其它插件链。</li>
+      </ol>
+    </details>
+  </section>
+</main>
+<script src="./app.js" defer></script>
+</body>
+</html>

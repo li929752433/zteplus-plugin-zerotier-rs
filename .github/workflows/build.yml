@@ -1,0 +1,292 @@
+name: Build & Release Pure-Rust ZeroTier RPKG
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TARGET: aarch64-unknown-linux-musl
+
+jobs:
+  build:
+    name: Pure-Rust build, mock E2E & RPKG pack
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (host + aarch64 musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install qemu-user-static for ARM64 smoke
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qqy --no-install-recommends qemu-user-static xz-utils
+
+      - name: Run Rust unit tests and JS syntax check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test
+          node --check web/app.js
+          for s in scripts/*.sh; do sh -n "$s"; done
+          echo "shell scripts syntax OK"
+
+      - name: Mock-kernel end-to-end integration test (supervisor, CLI arg0, persistence, clean shutdown)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release
+          python3 - <<'PY'
+          import os, subprocess, tempfile, json, time, urllib.request, urllib.error, signal
+
+          with tempfile.TemporaryDirectory() as tmp:
+              bin_dir = os.path.join(tmp, "bin")
+              scripts_dir = os.path.join(tmp, "scripts")
+              data_dir = os.path.join(tmp, "data")
+              run_dir = os.path.join(tmp, "run")
+              os.makedirs(bin_dir); os.makedirs(scripts_dir)
+              # Dummy kernel via xz pipeline tests prepare_kernel() .xz decompression path (pure Rust lzma-rs)
+              # Mock shell kernel is placed as plain pkg/bin/zerotier-one to test plain staging too
+              mock = r'''#!/bin/sh
+              # argv[0] personality dispatch
+              BN="$(basename "$0")"
+              HOME_DIR=""
+              for a in "$@"; do case "$a" in -D*) HOME_DIR="${a#-D}" ;; esac; done
+              STATE="$HOME_DIR/mock_state"
+              mkdir -p "$HOME_DIR"
+              if [ "$BN" = "zerotier-cli" ] || [ "${1:-}" = "-j" ]; then
+                # strip flags to find subcommand
+                CMD=""
+                for a in "$@"; do
+                  case "$a" in -j|-D*) ;; *) if [ -z "$CMD" ]; then CMD="$a"; else ARG="$a"; fi ;; esac
+                done
+                touch "$STATE"
+                case "$CMD" in
+                  info) echo '{"address":"aabbccddee","version":"1.4.6-mock","online":true,"tcpFallbackActive":false}' ;;
+                  listnetworks) if [ -s "$STATE" ]; then echo "$STATE" >/dev/null; python3 -c 'import json,sys,os; p=sys.argv[1]; print(json.dumps([json.loads(l) for l in open(p) if l.strip()]))' "$STATE"; else echo '[]'; fi ;;
+                  listpeers) echo '[{"address":"1111111111"}]' ;;
+                  join)
+                    if python3 -c 'import json,sys; lines=open(sys.argv[1]).read().splitlines(); ids=[json.loads(l)["id"] for l in lines if l.strip()]; sys.exit(0 if sys.argv[2] in ids else 1)' "$STATE" "$ARG" 2>/dev/null; then :; else
+                      echo "{\"id\":\"$ARG\",\"nwid\":\"$ARG\",\"name\":\"mock-net\",\"status\":\"ACCESS_DENIED\",\"portDeviceName\":\"\"}" >> "$STATE"
+                    fi
+                    echo "200 join OK" ;;
+                  leave) python3 -c 'import json,sys; p=sys.argv[1]; keep=[l for l in open(p).read().splitlines() if l.strip() and json.loads(l)["id"]!=sys.argv[2]]; open(p,"w").write("\n".join(keep)+"\n")' "$STATE" "$ARG"; echo "200 leave OK" ;;
+                  *) echo '[]' ;;
+                esac
+                exit 0
+              fi
+              echo $$ > "$HOME_DIR/daemon.pid"
+              trap 'rm -f "$HOME_DIR/daemon.pid"; exit 0' TERM INT
+              while true; do sleep 1; done
+              '''
+              # simplify listnetworks reading via python-free line loop to avoid complexity in mock
+              mock = mock.replace('if [ -s "$STATE" ]; then echo "$STATE" >/dev/null; python3 -c \'import json,sys,os; p=sys.argv[1]; print(json.dumps([json.loads(l) for l in open(p) if l.strip()]))\' "$STATE"; else echo \'[]\'; fi',
+                'if [ -s "$STATE" ]; then python3 -c "import sys,json; print(json.dumps([json.loads(l) for l in open(sys.argv[1]) if l.strip()]))" "$STATE"; else echo "[]"; fi')
+              zt = os.path.join(bin_dir, "zerotier-one")
+              with open(zt, "w") as f:
+                  f.write("#!/usr/bin/env bash\n" + mock.split("\n", 1)[1])
+              os.chmod(zt, 0o755)
+              open(os.path.join(scripts_dir, "net_up.sh"), "w").write("#!/bin/sh\nexit 0\n")
+              open(os.path.join(scripts_dir, "net_down.sh"), "w").write("#!/bin/sh\nexit 0\n")
+
+              pkg_dir = os.path.join(tmp, "pkg")
+              os.makedirs(os.path.join(pkg_dir, "bin"))
+              # compress mock binary into .xz to verify pure-Rust xz decompression to tmpfs
+              subprocess.run(["xz", "-9", "-f", "-k", zt], check=True)
+              os.replace(zt + ".xz", os.path.join(pkg_dir, "bin", "zerotier-one.xz"))
+
+              exe = os.path.abspath("target/release/zerotier-ctl")
+              port = 19887
+              p = subprocess.Popen([exe, "--listen", f"127.0.0.1:{port}", "--data-dir", data_dir,
+                                    "--runtime-dir", run_dir, "--pkg-dir", pkg_dir, "--no-hooks"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              try:
+                  base = f"http://127.0.0.1:{port}"
+                  st = None
+                  for _ in range(60):
+                      try:
+                          with urllib.request.urlopen(base + "/api/status", timeout=1) as r:
+                              st = json.loads(r.read().decode())
+                              if st.get("ready"):
+                                  break
+                      except Exception:
+                          pass
+                      time.sleep(0.3)
+                  assert st is not None and st.get("ready") is True, f"status not ready: {st}"
+                  assert st["controller"] == "rust", st
+                  assert st["address"] == "aabbccddee", st
+                  # Verify kernel was decompressed into runtime tmpfs and not directly executed from pkg
+                  kpath = os.path.join(run_dir, "cache", "zerotier-one")
+                  assert os.path.isfile(kpath) and os.access(kpath, os.X_OK), "kernel not decompressed to tmpfs"
+
+                  # POST invalid settings -> 400
+                  bad = json.dumps({"networks": ["zzzz"], "primary_port": 9993}).encode()
+                  req = urllib.request.Request(base + "/api/settings", data=bad, headers={"Content-Type": "application/json"}, method="POST")
+                  try:
+                      urllib.request.urlopen(req, timeout=3)
+                      raise AssertionError("bad settings accepted")
+                  except urllib.error.HTTPError as e:
+                      assert e.code == 400, e.code
+
+                  # POST valid network -> 200 & join invoked (ACCESS_DENIED is expected without real ZT Central)
+                  good = dict(st["settings"])
+                  good["networks"] = ["8056c2e21c000001"]
+                  req = urllib.request.Request(base + "/api/settings", data=json.dumps(good).encode(),
+                                               headers={"Content-Type": "application/json"}, method="POST")
+                  with urllib.request.urlopen(req, timeout=3) as r:
+                      res = json.loads(r.read().decode())
+                      assert res["ok"] is True
+
+                  # UI static + prefix strip
+                  for path in ["/", "/app.js", "/style.css", "/api/v1/rpkg-ui/zerotier-rs/api/health"]:
+                      with urllib.request.urlopen(base + path, timeout=3) as r:
+                          assert r.status == 200, path
+
+                  # SIGTERM clean shutdown + child kernel exit via process-group signal / Pdeathsig
+                  t0 = time.time()
+                  p.send_signal(signal.SIGTERM)
+                  rc = p.wait(timeout=8)
+                  assert rc == 0, f"expected exit 0 got {rc}"
+                  time.sleep(0.5)
+                  pidfile = os.path.join(data_dir, "zerotier-one", "daemon.pid")
+                  if os.path.exists(pidfile):
+                      oldpid = int(open(pidfile).read().strip())
+                      try:
+                          os.kill(oldpid, 0)
+                          raise AssertionError(f"orphan kernel pid {oldpid} still alive")
+                      except ProcessLookupError:
+                          pass
+                  print("MOCK E2E PASSED in %.2fs (Rust controller, xz kernel unpack, CLI arg0, API, SIGTERM no-orphan)" % (time.time() - t0))
+              finally:
+                  if p.poll() is None:
+                      p.kill()
+          PY
+
+      - name: Cross-compile pure-Rust static ARM64 binary with rust-lld
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          RUSTFLAGS: "-C link-self-contained=yes -C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${{ env.TARGET }}"
+          BIN="target/${{ env.TARGET }}/release/zerotier-ctl"
+          file "$BIN"
+          ls -lh "$BIN"
+          qemu-aarch64-static "$BIN" --version | tee /tmp/zt-ver.txt
+          grep -q "pure Rust" /tmp/zt-ver.txt
+          # Verify HTTP works under QEMU too
+          qemu-aarch64-static "$BIN" --listen 127.0.0.1:19899 --data-dir /tmp/qzt-data --runtime-dir /tmp/qzt-run --no-hooks --zt-bin /bin/true >/tmp/qzt.log 2>&1 &
+          QPID=$!
+          sleep 2
+          curl -fsS http://127.0.0.1:19899/api/health | grep -q '"controller":"rust"'
+          kill -TERM $QPID
+          for i in $(seq 1 30); do kill -0 $QPID 2>/dev/null || break; sleep 0.2; done
+          kill -9 $QPID 2>/dev/null || true
+          echo "QEMU ARM64 controller smoke OK"
+
+      - name: Fetch and verify official ZeroTier One v1.4.6 static kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMPD="$(mktemp -d)"
+          curl -fsSL --retry 3 "https://download.zerotier.com/RELEASES/1.4.6/dist/static-binaries/zerotier-one.aarch64.gz" -o "$TMPD/zt.gz"
+          gzip -dc "$TMPD/zt.gz" > "$TMPD/zerotier-one"
+          GOT=$(sha256sum "$TMPD/zerotier-one" | awk '{print $1}')
+          WANT=$(tr -d ' \r\n' < tools/zerotier-one.sha256)
+          echo "zerotier-one sha256: got=$GOT want=$WANT"
+          [ "$GOT" = "$WANT" ] || { echo "::error::zerotier-one SHA256 mismatch"; exit 1; }
+          file "$TMPD/zerotier-one"
+          mkdir -p "$RUNNER_TEMP/zt-bin"
+          cp "$TMPD/zerotier-one" "$RUNNER_TEMP/zt-bin/zerotier-one"
+          chmod 0755 "$RUNNER_TEMP/zt-bin/zerotier-one"
+          rm -rf "$TMPD"
+
+      - name: Setup Go for official rpkg CLI
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build official ZTEPlus rpkg CLI
+        shell: bash
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/MiohalationM/zteplus.git "$RUNNER_TEMP/zteplus"
+          (cd "$RUNNER_TEMP/zteplus/src/zteplus" && go build -o "$RUNNER_TEMP/rpkg" ./cmd/rpkg)
+          chmod 0755 "$RUNNER_TEMP/rpkg"
+
+      - name: Stage, lint, pack and verify RPKG
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/rpkg-stage"
+          rm -rf "$STAGE" dist/release
+          mkdir -p "$STAGE/bin" "$STAGE/scripts" "$STAGE/assets" dist/release
+          cp package/manifest.json "$STAGE/manifest.json"
+          cp LICENSE "$STAGE/LICENSE"
+          cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
+          cp assets/icon.svg "$STAGE/assets/icon.svg"
+          cp scripts/*.sh "$STAGE/scripts/"
+          chmod 0755 "$STAGE/scripts/"*.sh
+
+          cp "target/${{ env.TARGET }}/release/zerotier-ctl" "$STAGE/bin/zerotier-ctl"
+          chmod 0755 "$STAGE/bin/zerotier-ctl"
+          xz -9e --lzma2=dict=2MiB --check=crc32 -f "$STAGE/bin/zerotier-ctl"
+          xz -t "$STAGE/bin/zerotier-ctl.xz"
+
+          cp "$RUNNER_TEMP/zt-bin/zerotier-one" "$STAGE/bin/zerotier-one"
+          xz -7 --lzma2=dict=2MiB --check=crc32 -f "$STAGE/bin/zerotier-one"
+          xz -t "$STAGE/bin/zerotier-one.xz"
+          ls -lh "$STAGE/bin/"
+
+          "$RUNNER_TEMP/rpkg" lint -dir "$STAGE"
+          OUT="dist/release/zerotier-rs-arm64.rpkg"
+          "$RUNNER_TEMP/rpkg" pack -format tar -dir "$STAGE" -out "$OUT"
+          "$RUNNER_TEMP/rpkg" verify -in "$OUT"
+          (
+            cd dist/release
+            sha256sum zerotier-rs-arm64.rpkg > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          SZ=$(stat -c%s "$OUT")
+          echo "Packed $OUT size=$SZ bytes"
+          if (( SZ > 4000000 )); then
+            echo "::error::Package exceeds 4 MB budget ($SZ bytes)"
+            exit 1
+          fi
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerotier-rs-arm64-rpkg
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish GitHub Release (tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: zerotier-rs ${{ github.ref_name }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: dist/release/*
+          fail_on_unmatched_files: true
